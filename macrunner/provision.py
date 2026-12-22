@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ from .dmg import find_7zip
 from .macrecovery import RecoveryError, fetch_recovery_image, request_image_info
 from .opencore import build_opencore_image, build_ovmf_vars
 from .qemu import find_qemu, inspect_vm_files
-from .util import AppError, atomic_write_json, format_bytes, is_windows, now_iso, read_json, truncate
+from .util import AppError, atomic_write_json, disk_free_bytes, format_bytes, is_windows, now_iso, read_json, total_memory_bytes, truncate
 
 DEFAULT_MACOS_VERSION = "sonoma"
 DEFAULT_DISK_GB = 80
@@ -35,6 +36,8 @@ MIN_DISK_GB = 32
 MAX_DISK_GB = 1024
 DEFAULT_OSK = "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"
 ACTIVE_STATUSES = ("running", "canceling")
+PREFLIGHT_BLOCK_FREE_BYTES = 512 * 1024 * 1024
+PREFLIGHT_WARN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 
 MACOS_VERSIONS: dict[str, dict[str, Any]] = {
     "sonoma": {"id": "sonoma", "label": "macOS Sonoma", "version": "14", "board": "Mac-827FAC58A8FDFA22", "os_type": "default", "recommended": True},
@@ -178,10 +181,11 @@ def _qemu_image_name() -> str:
 
 
 class VmProvisioner:
-    def __init__(self, data_dir: Path, config_store: ConfigStore, *, qemu: Any = None):
+    def __init__(self, data_dir: Path, config_store: ConfigStore, *, qemu: Any = None, gate: Any = None):
         self.data_dir = Path(data_dir)
         self.config_store = config_store
         self.qemu = qemu
+        self.gate = gate
         self.vm_dir = self.data_dir / "vm"
         self.tools_dir = self.data_dir / "tools"
         self.qemu_dir = self.tools_dir / "qemu"
@@ -303,6 +307,130 @@ class VmProvisioner:
         )
         return checks
 
+    def _preflight(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        q = cfg["runtime"]["qemu"]
+        checks: list[dict[str, Any]] = []
+
+        def add(check_id: str, label: str, status: str, detail: str, fix: str = "") -> None:
+            checks.append({"id": check_id, "label": label, "status": status, "detail": detail, "fix": fix})
+
+        free = disk_free_bytes(self.data_dir)
+        if free is None:
+            add("disk_space", "Free disk space", "info", "MacRunner could not read the free space on the drive for its data folder.")
+        elif free < PREFLIGHT_BLOCK_FREE_BYTES:
+            add(
+                "disk_space",
+                "Free disk space",
+                "fail",
+                f"Only {format_bytes(free)} is free on the drive for {self.data_dir}. Setup needs room for downloads, the recovery image, and the macOS disk.",
+                "Free at least 6 GB on the drive that holds the MacRunner data folder, then run setup again.",
+            )
+        elif free < PREFLIGHT_WARN_FREE_BYTES:
+            add(
+                "disk_space",
+                "Free disk space",
+                "warn",
+                f"{format_bytes(free)} is free on the drive for {self.data_dir}.",
+                "Keep at least 6 GB free so the downloads and recovery image have room.",
+            )
+        else:
+            add("disk_space", "Free disk space", "ok", f"{format_bytes(free)} free on the drive for {self.data_dir}.")
+
+        total = total_memory_bytes()
+        vm_mb = int(q.get("memory_mb") or 8192)
+        if not total or total <= 0:
+            add("memory", "Memory", "info", f"The VM is set to {vm_mb} MB. MacRunner could not read this PC's memory size.")
+        else:
+            total_mb = max(1, int(total) // (1024 * 1024))
+            if vm_mb > total_mb or vm_mb * 4 >= total_mb * 3:
+                add(
+                    "memory",
+                    "Memory",
+                    "warn",
+                    f"The VM is set to {vm_mb} MB, and this PC has about {total_mb} MB.",
+                    "Lower Memory (MB) in Runtime settings to leave at least 2 GB for Windows and other apps.",
+                )
+            else:
+                add("memory", "Memory", "ok", f"{vm_mb} MB for the VM; this PC has about {total_mb} MB.")
+
+        host_cores = os.cpu_count() or 0
+        vm_cores = int(q.get("cpu_cores") or 4)
+        if host_cores <= 0:
+            add("cpu", "CPU cores", "info", f"The VM is set to {vm_cores} CPU cores. MacRunner could not read this PC's CPU count.")
+        elif host_cores - vm_cores < 2 and vm_cores > 1:
+            add(
+                "cpu",
+                "CPU cores",
+                "warn",
+                f"The VM is set to {vm_cores} CPU cores, and this PC has {host_cores}.",
+                "Lower CPU cores in Runtime settings to leave at least two cores for Windows and other apps.",
+            )
+        else:
+            add("cpu", "CPU cores", "ok", f"{vm_cores} {'core' if vm_cores == 1 else 'cores'} for the VM; this PC has {host_cores}.")
+
+        accel = q.get("accelerator") or "whpx"
+        if accel == "tcg":
+            add("accelerator", "Accelerator", "ok", "TCG software emulation works without hardware virtualization, but macOS runs slowly.")
+        elif accel == "whpx":
+            if is_windows():
+                dll = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WinHvPlatform.dll"
+                if dll.is_file():
+                    add("accelerator", "Accelerator", "ok", "WHPX (Windows Hypervisor Platform) is available.")
+                else:
+                    add(
+                        "accelerator",
+                        "Accelerator",
+                        "warn",
+                        "WHPX (Windows Hypervisor Platform) was not found on this PC.",
+                        "Open Windows Features and turn on Windows Hypervisor Platform, restart the PC, then try again. Or set Accelerator to TCG in Runtime settings for slow software emulation.",
+                    )
+            else:
+                add(
+                    "accelerator",
+                    "Accelerator",
+                    "warn",
+                    f"WHPX is for Windows. This PC runs {platform.system() or 'another system'}.",
+                    "Set Accelerator in Runtime settings to KVM on Linux, HVF on macOS, or TCG for software emulation.",
+                )
+        elif accel == "kvm":
+            if platform.system() == "Linux" and Path("/dev/kvm").exists() and os.access("/dev/kvm", os.R_OK | os.W_OK):
+                add("accelerator", "Accelerator", "ok", "KVM is available at /dev/kvm.")
+            else:
+                add(
+                    "accelerator",
+                    "Accelerator",
+                    "warn",
+                    "KVM is not available on this PC.",
+                    "Use a Linux PC with KVM access, or set Accelerator to TCG for slow software emulation.",
+                )
+        elif accel == "hvf":
+            if platform.system() == "Darwin":
+                add("accelerator", "Accelerator", "ok", "HVF is available on this Mac.")
+            else:
+                add(
+                    "accelerator",
+                    "Accelerator",
+                    "warn",
+                    "HVF is for macOS hosts.",
+                    "Set Accelerator in Runtime settings to match this PC, or use a Remote Mac instead.",
+                )
+
+        sevenzip = find_7zip()
+        if sevenzip:
+            add("sevenzip", "7-Zip", "ok", sevenzip)
+        else:
+            add(
+                "sevenzip",
+                "7-Zip",
+                "warn",
+                "7-Zip was not found. MacRunner needs it to unpack QEMU and read DMG files on Windows.",
+                "Install 7-Zip from 7-zip.org (or run install.cmd again) and reopen MacRunner.",
+            )
+
+        blockers = sum(1 for check in checks if check["status"] == "fail")
+        warnings = sum(1 for check in checks if check["status"] == "warn")
+        return {"ok": blockers == 0, "blockers": blockers, "warnings": warnings, "checks": checks}
+
     def status(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             state = copy.deepcopy(self._state)
@@ -310,6 +438,7 @@ class VmProvisioner:
         inspect = self._inspect(cfg)
         state["ready"] = inspect["ready"]
         state["checks"] = inspect
+        state["preflight"] = self._preflight(cfg)
         state["running"] = state["status"] in ACTIVE_STATUSES
         state["current_macos_version"] = cfg["runtime"]["qemu"].get("vm_macos_version", "")
         state["macos_versions"] = [dict(item) for item in MACOS_VERSIONS.values()]
@@ -350,25 +479,38 @@ class VmProvisioner:
                     status=409,
                 )
             version, disk = self._validate(macos_version, disk_gb)
+            preflight = self._preflight(self.config_store.load())
+            if not preflight["ok"]:
+                blockers = [f"{check['detail']} {check['fix']}".strip() for check in preflight["checks"] if check["status"] == "fail"]
+                raise VmProvisionError("MacRunner cannot start setup. " + " ".join(blockers), code="preflight_failed", status=409)
             info = MACOS_VERSIONS[version]
-            self._cancel = threading.Event()
-            state = _empty_state()
-            state.update(
-                {
-                    "status": "running",
-                    "started_at": now_iso(),
-                    "macos_version": version,
-                    "macos_label": f"{info['label']} ({info['version']})",
-                    "disk_gb": disk,
-                    "current_step": "qemu",
-                    "message": "Starting setup…",
-                }
-            )
-            state["steps"][0]["status"] = "active"
-            state["steps"][0]["message"] = "Checking for QEMU…"
-            self._state = state
-            self._last_save = 0.0
-            self._save()
+            if self.gate is not None and not self.gate.acquire("setup"):
+                owner = self.gate.owner()
+                if owner in ("backup", "restore"):
+                    raise VmProvisionError("A VM disk backup or restore is running. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+                raise VmProvisionError("The VM is busy with another action. Wait for it to finish, then run setup again.", code="vm_busy", status=409)
+            try:
+                self._cancel = threading.Event()
+                state = _empty_state()
+                state.update(
+                    {
+                        "status": "running",
+                        "started_at": now_iso(),
+                        "macos_version": version,
+                        "macos_label": f"{info['label']} ({info['version']})",
+                        "disk_gb": disk,
+                        "current_step": "qemu",
+                        "message": "Starting setup…",
+                    }
+                )
+                state["steps"][0]["status"] = "active"
+                state["steps"][0]["message"] = "Checking for QEMU…"
+                self._state = state
+                self._last_save = 0.0
+                self._save()
+            finally:
+                if self.gate is not None:
+                    self.gate.release("setup")
         return {"macos_version": version, "disk_gb": disk, "force": bool(force)}
 
     def start(self, macos_version: str = DEFAULT_MACOS_VERSION, disk_gb: int = DEFAULT_DISK_GB, force: bool = False) -> dict[str, Any]:
@@ -674,6 +816,12 @@ class VmProvisioner:
             if detected is not None:
                 self._log(detected["message"])
                 return detected
+        sevenzip = find_7zip()
+        if not sevenzip:
+            raise VmProvisionError(
+                "7-Zip is needed to unpack QEMU. Install 7-Zip from 7-zip.org (or run the MacRunner installer with Internet access), then click Prepare macOS VM again.",
+                code="sevenzip_missing",
+            )
         release = resolve_qemu_release()
         filename = release["filename"]
         self._log(f"QEMU download: {release['label']}.")
@@ -689,12 +837,6 @@ class VmProvisioner:
 
         self._download_file(release["url"], setup_path, label=release["label"], sha512=release["sha512"], progress=on_progress)
 
-        sevenzip = find_7zip()
-        if not sevenzip:
-            raise VmProvisionError(
-                "7-Zip is needed to unpack QEMU. Install 7-Zip from 7-zip.org (or run the MacRunner installer with Internet access), then click Prepare macOS VM again.",
-                code="sevenzip_missing",
-            )
         self._check_cancel()
         self._set_step("qemu", "active", f"Unpacking {release['label']}…", progress=None)
         self.tools_dir.mkdir(parents=True, exist_ok=True)

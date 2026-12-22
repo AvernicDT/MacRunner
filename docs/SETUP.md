@@ -23,7 +23,7 @@ Test the PC at any time with:
 macrunner doctor
 ```
 
-The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix.
+The Doctor panel in the app (or `macrunner doctor --json`) lists what works and what needs a fix. If you need help, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The JSON report hides the Apple OSK, private SSH keys, and uploaded files.
 
 For a quick pass/fail check, run the smoke test from the MacRunner folder (or `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` after install):
 
@@ -71,6 +71,8 @@ Then open `http://127.0.0.1:3000/`. Use `--host` / `--port` for another address 
    - **macOS Tahoe 26**.
 4. Pick the size of a **new** disk (64 GB, 80 GB, 128 GB, or a value from 32 to 1024 GB). This size is used only when no disk exists yet.
 5. Click **Prepare macOS VM**. Setup runs in the background; you can close the dialog, keep using MacRunner, or cancel with **Cancel setup**.
+
+Before setup starts, MacRunner checks free disk space, memory, CPU cores, the accelerator, and 7-Zip. Less than 512 MB free stops setup with a fix. Less than 6 GB free, a large VM memory or core count, a mismatched accelerator, or missing 7-Zip shows a warning in the Local macOS VM card and the setup dialog; warnings do not stop setup, except that QEMU download stops with a clear message when 7-Zip is missing. Run `macrunner vm setup-status` to see the same checks as JSON.
 
 The same flow is available on the command line:
 
@@ -131,9 +133,12 @@ The macOS disk keeps its state between runs. Later starts boot straight into mac
 Installing and launching apps in the VM uses SSH into `127.0.0.1:2222`, which QEMU forwards to port 22 in macOS. MacRunner logs in with keys only (no password prompt).
 
 1. In macOS, open **System Settings → General → Sharing** and turn on **Remote Login**.
-2. Add your SSH public key to `~/.ssh/authorized_keys` for that macOS user. You can paste the key into a file with Terminal inside the VM, or generate a key there and copy the private key to Windows if you prefer.
-3. In MacRunner, open **Runtime → Mac login**: set the user name (default `macrunner`) and, if your key is not in the default SSH location or ssh-agent, set the private key path.
-4. Click **Test connection** (or run `macrunner runtime test`). When it shows online, use **Install an app** and **Library** as usual.
+2. In MacRunner, open **Runtime → Mac login** and click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line. Click **Copy**.
+3. Inside macOS, add that public key line to `~/.ssh/authorized_keys` for your macOS user (for example in Terminal inside the VM).
+4. In **Runtime → Mac login**, check the user name (default `macrunner`). The private key path is already saved by **Create SSH key**; change it only if you use a different key.
+5. Click **Test connection** (or run `macrunner runtime test`). When it shows online, use **Install an app** and **Library** as usual.
+
+The **First-boot checklist** on the Runtime page tracks these steps: VM files ready, VM running, SSH key ready, and SSH online. You can also paste a public key that you made by hand.
 
 Without SSH, the VM screen still works and you can use macOS by hand, but MacRunner cannot copy apps into it.
 
@@ -142,17 +147,35 @@ Without SSH, the VM screen still works and you can use macOS by hand, but MacRun
 If you already have a real Mac (or another macOS VM), open **Runtime → Remote Mac**:
 
 - On the Mac: turn on **Remote Login** (SSH) and **Screen Sharing** (VNC, port 5900 by default).
-- Add your public key to `~/.ssh/authorized_keys` on the Mac.
-- In MacRunner: choose **Remote Mac**, enter the host, SSH port (22), user, private key path, VNC host/port, and save.
+- In MacRunner, click **Create SSH key** in **Runtime → Mac login** (or run `macrunner runtime ssh-key`), then add the public key line to `~/.ssh/authorized_keys` on the Mac.
+- In MacRunner: choose **Remote Mac**, enter the host, SSH port (22), user, private key path (saved by **Create SSH key**), VNC host/port, and save.
 - Use **Test connection** to check.
 
 The local QEMU VM is the default and does not need a second computer. Remote mode uses the OpenSSH client from Windows (`ssh.exe`, `scp.exe`); enable the **OpenSSH Client** optional feature if `macrunner doctor` says it is missing.
 
-## 6. Troubleshooting
+## 6. VM disk backups
+
+Use **VM disk backups** on the Runtime page, or the command line, to save a copy of the macOS disk before you update macOS or make a major change:
+
+```
+macrunner vm backup create [--label "Before update"]
+macrunner vm backup list [--json]
+macrunner vm backup restore <id>
+macrunner vm backup remove <id>
+```
+
+- Backups go to `<data folder>/vm/backups/<id>/` with the disk copy and a `meta.json` file.
+- Stop the VM and wait for setup to finish before you create or restore a backup. MacRunner refuses with a clear message if either is active.
+- **Restore** replaces the current macOS disk with the backup. Before it replaces the disk, MacRunner saves the current disk as an automatic safety backup labeled `Before restore <id>`. You can delete that safety backup later.
+- The current disk format must match the backup format. MacRunner refuses a restore when they differ.
+- Backups copy the whole disk, so they can be large. Delete backups you no longer need.
+
+## 7. Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
 | `smoke-test.cmd` reports a FAIL | Read the **Fix:** line under that check. For WHPX, run the `dism` command as administrator and restart. For Python or 7-Zip, run `install.cmd` again. For VM setup, click **Prepare macOS VM**. |
+| Setup stops with “Setup needs attention” or free disk space error | Free at least 6 GB on the drive that holds the MacRunner data folder, then try setup again. The setup card and dialog show the failed check and the fix. |
 | `macrunner doctor` says QEMU is missing | In the app, open Runtime and click **Prepare macOS VM**. The installer does not bundle QEMU. |
 | Setup stops with a 7-Zip message | Install 7-Zip from 7-zip.org (or run `install.cmd` again) and click **Try setup again**. You can also set `MACRUNNER_7Z` to the full path of `7z.exe`. |
 | QEMU exits at once with a WHPX or accelerator error | Turn on **Windows Hypervisor Platform**, check that virtualization is enabled in the BIOS/UEFI, and restart. On a PC without WHPX you can set the accelerator to `tcg` in Runtime settings; it is much slower. |
@@ -162,11 +185,11 @@ The local QEMU VM is the default and does not need a second computer. Remote mod
 | Setup says the disk is not qcow2 | MacRunner will never delete an existing disk. Rename or move that `macOS.qcow2` file, then run setup again. |
 | VM starts but MacRunner says SSH is offline | Inside macOS, turn on Remote Login, add your public key to `~/.ssh/authorized_keys`, and set the user and key path in Runtime → Mac login. |
 | Browser does not open the app | Open `http://127.0.0.1:3000/` yourself. If port 3000 is busy, run `macrunner serve --port 3001`. |
-| Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2`. |
+| Need to start over with downloads | Run setup with **Download everything again** (`macrunner vm setup --force`) or delete the files under `%LOCALAPPDATA%\MacRunner\tools\cache` and `%LOCALAPPDATA%\MacRunner\vm` except `macOS.qcow2` and `backups`. |
 
-The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically.
+The QEMU command preview and the QEMU log in Runtime both hide the OSK automatically. For support, click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics`. The report hides the OSK, private SSH keys, and uploaded files.
 
-## 7. Uninstall
+## 8. Uninstall
 
 Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` from the Start Menu or the folder you installed from.
 
@@ -179,13 +202,16 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
   ```
   Before deleting with `-PurgeData`, the uninstaller checks that the folder looks like MacRunner data and is not a protected folder. If the check fails, it removes nothing. Deleting data cannot be undone.
 
-## 8. Where things are stored
+## 9. Where things are stored
 
 ```
 %LOCALAPPDATA%\MacRunner\
   config.json            settings (including the Apple OSK)
   vm_state.json          PID of a running QEMU process, while it runs
   apps\                  installed app records and icons
+  ssh\
+    macrunner_ed25519    private SSH key (stays on this PC)
+    macrunner_ed25519.pub  public SSH key line
   vm\
     OpenCore.img         FAT32 OpenCore boot disk
     OpenCore\            unpacked copy of the same EFI files
@@ -194,6 +220,10 @@ Open **Settings → Apps → MacRunner → Uninstall**, or run `uninstall.cmd` f
     recovery.json        macOS version, product ID, verification state
     macOS.qcow2          the macOS disk (your data)
     setup_state.json     setup progress and recent log lines
+    backups\
+      <backup-id>\
+        disk.qcow2       copy of the macOS disk
+        meta.json        backup name, date, size, and disk format
   tools\
     qemu\                QEMU for Windows
     cache\               downloaded archives (reused by setup)

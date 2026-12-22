@@ -20,15 +20,17 @@ from typing import Any, BinaryIO
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from .backups import BACKUP_ID_RE, VMBackupManager
 from .config import ConfigStore, ConfigError
 from .dmg import dmg_tool_label, find_7zip
 from .installer import Installer
 from .library import Library, LibraryError
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS, VmProvisioner
-from .qemu import QemuError, QemuManager
+from .qemu import OSK_RE, QemuError, QemuManager
 from .remote import find_ssh_tool
 from .runtime import RuntimeManager
-from .util import AppError, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path, sanitize_upload_filename
+from .sshkey import ensure_ssh_key, inspect_ssh_key, managed_key_path
+from .util import AppError, OperationGate, atomic_write_json, default_data_dir, ensure_dir, now_iso, read_json, safe_relative_path, sanitize_upload_filename
 from .websocket import accept_key, bridge_websocket
 
 LOG = logging.getLogger("macrunner.server")
@@ -214,21 +216,80 @@ class AppContext:
         self.library = Library(self.data_dir)
         self.installer = Installer(self.library, self.data_dir)
         self.qemu = QemuManager(self.data_dir, self.config_store)
-        self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu)
-        self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner)
+        self.vm_gate = OperationGate()
+        self.provisioner = VmProvisioner(self.data_dir, self.config_store, qemu=self.qemu, gate=self.vm_gate)
+        self.runtime = RuntimeManager(self.config_store, self.library, self.qemu, self.data_dir, provisioner=self.provisioner, gate=self.vm_gate)
+        self.backups = VMBackupManager(self.data_dir, self.config_store, self.qemu, provisioner=self.provisioner, gate=self.vm_gate)
         self.uploads = UploadStore(self.data_dir, max_upload_bytes)
         try:
+            self.backups.cleanup_stale()
             self.library.cleanup_staging()
             self.uploads.cleanup_stale()
-        except OSError:
+        except (OSError, AppError):
             pass
 
     def vm_setup_payload(self, full: bool = True, state: dict[str, Any] | None = None) -> dict[str, Any]:
         state = state if state is not None else self.provisioner.status()
         if full:
             return state
-        keys = ("status", "ready", "running", "current_step", "message", "error", "macos_version", "macos_label", "disk_gb", "current_macos_version", "checks", "updated_at", "macos_versions")
+        keys = ("status", "ready", "running", "current_step", "message", "error", "macos_version", "macos_label", "disk_gb", "current_macos_version", "checks", "preflight", "updated_at", "macos_versions")
         return {key: state.get(key) for key in keys}
+
+    def backups_payload(self) -> dict[str, Any]:
+        items = self.backups.list()
+        return {
+            "backups": items,
+            "total_bytes": sum(int(item.get("bytes") or 0) for item in items),
+            "dir": str(self.backups.backups_dir),
+        }
+
+    def ssh_key_payload(self) -> dict[str, Any]:
+        cfg = self.config_store.load()
+        info = inspect_ssh_key(self.data_dir)
+        configured = str(cfg["runtime"]["ssh"].get("key_path") or "")
+        info["configured_key_path"] = configured
+        if configured:
+            left = os.path.normcase(os.path.abspath(os.path.expanduser(configured)))
+            right = os.path.normcase(os.path.abspath(os.path.expanduser(str(info["key_path"]))))
+            info["saved"] = left == right
+        else:
+            info["saved"] = False
+        return info
+
+    def diagnostics(self) -> dict[str, Any]:
+        cfg = self.config_store.load()
+        setup_state = self.provisioner.status(cfg=cfg)
+        runtime_state = self.runtime.status(refresh=False, cfg=cfg, setup=setup_state)
+        doctor = self.runtime.doctor(refresh=False)
+        backup_items = self.backups.list()
+        try:
+            key_info = inspect_ssh_key(self.data_dir)
+        except AppError as exc:
+            key_info = {"exists": False, "key_path": str(managed_key_path(self.data_dir)), "public_key": "", "error": exc.message}
+        settings = self.config_store.redacted()
+        extra_args = settings["runtime"]["qemu"].get("extra_args")
+        if isinstance(extra_args, str):
+            settings["runtime"]["qemu"]["extra_args"] = OSK_RE.sub(r"\1***", extra_args)
+        return {
+            "generated_at": now_iso(),
+            "version": __version__,
+            "redacted": True,
+            "note": "The Apple OSK, private SSH key, and uploaded files are not included.",
+            "platform": {
+                "system": platform.system(),
+                "release": platform.release(),
+                "machine": platform.machine(),
+                "python": platform.python_version(),
+            },
+            "runtime": runtime_state,
+            "settings": settings,
+            "doctor": doctor,
+            "vm_setup": setup_state,
+            "qemu_command": self.qemu.command_preview(cfg),
+            "qemu_log": self.qemu.logs(120),
+            "backups": backup_items,
+            "ssh_key": key_info,
+        }
 
     def overview(self, refresh: bool = False) -> dict[str, Any]:
         cfg = self.config_store.load()
@@ -530,6 +591,15 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
             if path == "/api/runtime/vm/setup":
                 self._send_json(200, app.vm_setup_payload(full=True))
                 return
+            if path == "/api/runtime/vm/backups":
+                self._send_json(200, {"ok": True, **app.backups_payload()})
+                return
+            if path == "/api/runtime/ssh-key":
+                self._send_json(200, {"ok": True, **app.ssh_key_payload()})
+                return
+            if path == "/api/diagnostics":
+                self._send_json(200, app.diagnostics())
+                return
             if path == "/api/display":
                 target, reason = app.runtime.display_target()
                 self._send_json(200, {"ready": target is not None, "reason": reason, "ws_path": "/ws/vnc"})
@@ -591,6 +661,23 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 app.runtime.invalidate()
                 self._send_json(200, {"ok": True, "setup": state})
                 return
+            if path == "/api/runtime/ssh-key":
+                result = ensure_ssh_key(app.data_dir)
+                app.config_store.update({"runtime": {"ssh": {"key_path": result["key_path"]}}})
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, **result, "saved": True})
+                return
+            if path == "/api/runtime/vm/backups":
+                body = self._read_optional_json()
+                backup = app.backups.create(body.get("label"))
+                self._send_json(200, {"ok": True, "backup": backup, **app.backups_payload()})
+                return
+            match = re.fullmatch(rf"/api/runtime/vm/backups/({BACKUP_ID_RE.pattern})/restore", path)
+            if match:
+                result = app.backups.restore(match.group(1))
+                app.runtime.invalidate()
+                self._send_json(200, {"ok": True, **result, **app.backups_payload()})
+                return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 
         if method == "PUT":
@@ -616,6 +703,11 @@ class MacRunnerHandler(BaseHTTPRequestHandler):
                 app.library.remove_app(app_id)
                 remote = app.runtime.remove_remote(app_id)
                 self._send_json(200, {"ok": True, "removed": True, **remote})
+                return
+            match = re.fullmatch(rf"/api/runtime/vm/backups/({BACKUP_ID_RE.pattern})", path)
+            if match:
+                removed = app.backups.remove(match.group(1))
+                self._send_json(200, {"ok": True, "removed_backup": removed, **app.backups_payload()})
                 return
             raise AppError("API endpoint not found.", code="not_found", status=404)
 

@@ -56,9 +56,23 @@ The **Prepare macOS VM** button (or `macrunner vm setup`) runs these steps:
 
 Progress, logs, and errors are shown in the app and in `macrunner vm setup-status`. You can close the window while setup runs, cancel it, or run it again later; finished downloads are reused. To change options after setup, open the setup dialog, expand **Setup details, options, and log**, pick the options, and click **Prepare again**. Stop the VM first: setup refuses to run while the VM is on.
 
+Before setup starts, MacRunner runs readiness checks: free disk space, memory, CPU cores, accelerator, and 7-Zip. Low disk space stops setup with a clear fix. Other warnings appear in the setup card and dialog and do not stop setup. Setup also stops before QEMU downloads if 7-Zip is missing.
+
 ## Optional: Remote Mac
 
 Open **Runtime → Remote Mac** to use a real Mac or another macOS VM instead of the local VM. MacRunner uses the OpenSSH client (`ssh`, `scp`) with key login (it never asks for a password) and connects to Screen Sharing/VNC on port 5900 by default. Set the host, SSH port, user, private key path, and VNC port in Runtime.
+
+## SSH key and first-boot checklist
+
+In **Runtime → Mac login**, click **Create SSH key** (or run `macrunner runtime ssh-key`). MacRunner creates an ed25519 key in `<data folder>/ssh/macrunner_ed25519`, never overwrites an existing key, saves the private key path in Runtime settings, and shows the public key line. Copy that line into `~/.ssh/authorized_keys` inside macOS. The **First-boot checklist** on the Runtime page tracks four steps: VM files ready, VM running, SSH key ready, and SSH online.
+
+## VM disk backups
+
+The **VM disk backups** card on the Runtime page (or `macrunner vm backup ...`) copies the stopped macOS disk to `<data folder>/vm/backups/<id>/`. Create, list, restore, and delete backups from the card or the command line. Backups need the VM to be stopped and setup idle. Restoring replaces the macOS disk with the backup and first saves the current disk as an automatic safety backup. The disk format must match the backup. A full backup can be large because it copies the whole disk.
+
+## Diagnostics
+
+Click **Copy diagnostics** on the Runtime page or run `macrunner diagnostics` to get a JSON report with the version, platform, runtime status, settings, doctor checks, setup state, masked QEMU command and log, backups, and SSH key status. The report hides the Apple OSK, private SSH keys, and uploaded files. It helps when you ask for support.
 
 ## Install sources
 
@@ -73,12 +87,17 @@ python -m macrunner serve [--host 127.0.0.1] [--port 3000] [--no-browser]
 python -m macrunner vm setup [--macos sonoma|sequoia|tahoe] [--disk-gb 80] [--force] [--json]
 python -m macrunner vm setup-status [--json]
 python -m macrunner vm start | stop | status | logs | command
+python -m macrunner vm backup list [--json]
+python -m macrunner vm backup create [--label NAME] [--json]
+python -m macrunner vm backup restore <id> [--json]
+python -m macrunner vm backup remove <id> [--json]
 python -m macrunner install <path> [--json]
 python -m macrunner list [--json]
 python -m macrunner launch <app> | quit <app>
 python -m macrunner remove <app> [-y]
 python -m macrunner doctor [--json]
-python -m macrunner runtime status | test
+python -m macrunner diagnostics
+python -m macrunner runtime status | test | ssh-key [--json]
 ```
 
 After `install.cmd`, the `macrunner` command works in a new terminal. Lines like these also work without installing:
@@ -96,6 +115,8 @@ python -m macrunner vm setup
 | Data folder | `%LOCALAPPDATA%\MacRunner` (override with `MACRUNNER_HOME`) |
 | Installed apps | `%LOCALAPPDATA%\MacRunner\apps` |
 | VM files (QEMU, OpenCore, recovery, disk) | `%LOCALAPPDATA%\MacRunner\vm` |
+| VM disk backups | `%LOCALAPPDATA%\MacRunner\vm\backups` |
+| Managed SSH key | `%LOCALAPPDATA%\MacRunner\ssh` (private key stays on this PC) |
 | Tools and downloads | `%LOCALAPPDATA%\MacRunner\tools` |
 | Smoke test (installed) | `%LOCALAPPDATA%\Programs\MacRunner\smoke-test.cmd` |
 
@@ -115,7 +136,7 @@ Set `OCVALIDATE` to an OpenCore `ocvalidate` binary to also check the generated 
 OCVALIDATE=/path/to/ocvalidate python3 -m unittest discover -s tests
 ```
 
-The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
+The test suite covers the FAT32 writer (with an independent FAT32 reader), the OVMF variable store, the OpenCore config and boot image, the Apple recovery protocol and download checks (with a mock server), the provisioner steps and readiness checks, SSH key creation, VM disk backups, diagnostics redaction, the QEMU command line, the HTTP API, and static and PowerShell helper checks for the Windows scripts. It does not boot macOS: a real first boot needs a Windows PC with Windows Hypervisor Platform and takes several minutes. The Windows scripts target Windows PowerShell 5.1 (the version that ships with Windows 10 and 11). Run `smoke-test.cmd` on Windows to check the real PC.
 
 ### Project layout
 

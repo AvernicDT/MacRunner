@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,30 @@ class AppError(Exception):
         if status is not None:
             self.status = status
         self.detail = detail
+
+
+class OperationGate:
+    """One shared owner for VM lifecycle operations such as start, setup, backup, and restore."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner: str | None = None
+
+    def owner(self) -> str | None:
+        with self._lock:
+            return self._owner
+
+    def acquire(self, owner: str) -> bool:
+        with self._lock:
+            if self._owner is not None:
+                return False
+            self._owner = owner
+            return True
+
+    def release(self, owner: str) -> None:
+        with self._lock:
+            if self._owner == owner:
+                self._owner = None
 
 
 def is_windows() -> bool:
@@ -110,6 +136,61 @@ def format_bytes(size: int | float | None) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} TB"
+
+
+def disk_free_bytes(path: Path | str) -> int | None:
+    """Return the free bytes on the drive that holds path, or None."""
+    candidate = Path(path)
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    try:
+        return int(shutil.disk_usage(candidate).free)
+    except OSError:
+        return None
+
+
+def total_memory_bytes() -> int | None:
+    """Return the total physical memory in bytes, or None when unknown."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            status = MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys)
+        except Exception:
+            pass
+        return None
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and pages > 0:
+            return page_size * pages
+    except (ValueError, OSError, AttributeError):
+        pass
+    return None
 
 
 def is_valid_app_id(app_id: str) -> bool:

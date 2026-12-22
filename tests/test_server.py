@@ -672,5 +672,145 @@ class FakeQemuLifecycleTests(ServerTestBase):
         self.assertEqual(overview["runtime"]["summary"], "VM stopped")
 
 
+class NewFeatureApiTests(ServerTestBase):
+    def _seed_disk(self) -> Path:
+        disk = self.data_dir / "vm" / "macOS.qcow2"
+        disk.parent.mkdir(parents=True, exist_ok=True)
+        disk.write_bytes(b"QFI\xfb" + b"old-disk-data" * 8)
+        self.app.config_store.update({"runtime": {"qemu": {"disk_image": str(disk), "disk_format": "qcow2"}}})
+        return disk
+
+    def test_backup_api_flow(self):
+        disk = self._seed_disk()
+        old_bytes = disk.read_bytes()
+        status, _headers, data = self.json_request("GET", "/api/runtime/vm/backups")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["backups"], [])
+        self.assertEqual(data["total_bytes"], 0)
+
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "Before update"})
+        self.assertEqual(status, 200, data)
+        backup = data["backup"]
+        self.assertEqual(backup["label"], "Before update")
+        self.assertEqual(backup["bytes"], len(old_bytes))
+        self.assertEqual(len(data["backups"]), 1)
+        self.assertEqual(data["total_bytes"], len(old_bytes))
+
+        disk.write_bytes(b"QFI\xfb" + b"changed-disk" * 8)
+        status, _headers, data = self.json_request("POST", f"/api/runtime/vm/backups/{backup['id']}/restore", {})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["restored"]["id"], backup["id"])
+        safety = data["safety_backup"]
+        self.assertIsNotNone(safety)
+        self.assertTrue(safety["automatic"])
+        self.assertEqual(len(data["backups"]), 2)
+        self.assertEqual(disk.read_bytes(), old_bytes)
+
+        status, _headers, data = self.json_request("DELETE", f"/api/runtime/vm/backups/{safety['id']}")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["removed_backup"]["id"], safety["id"])
+        self.assertEqual(len(data["backups"]), 1)
+
+        status, _headers, data = self.json_request("DELETE", "/api/runtime/vm/backups/20990101-000000-abcdef")
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"]["code"], "backup_not_found")
+        status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {"label": "x" * 81})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "invalid_backup_label")
+        with mock.patch.object(self.app.qemu, "status", return_value={"running": True}):
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/backups", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "vm_running")
+
+    def test_ssh_key_api_updates_settings(self):
+        key_path = str(self.data_dir / "ssh" / "macrunner_ed25519")
+        public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey MacRunner"
+        missing = {"exists": False, "key_path": key_path, "public_key": ""}
+        with mock.patch("macrunner.server.inspect_ssh_key", return_value=dict(missing)):
+            status, _headers, data = self.json_request("GET", "/api/runtime/ssh-key")
+        self.assertEqual(status, 200)
+        self.assertFalse(data["exists"])
+        self.assertFalse(data["saved"])
+
+        created = {"exists": True, "created": True, "key_path": key_path, "public_key": public_key}
+        with mock.patch("macrunner.server.ensure_ssh_key", return_value=created) as ensure:
+            status, _headers, data = self.json_request("POST", "/api/runtime/ssh-key", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["created"])
+        self.assertTrue(data["saved"])
+        self.assertEqual(data["public_key"], public_key)
+        ensure.assert_called_once()
+        cfg = self.app.config_store.load()
+        self.assertEqual(cfg["runtime"]["ssh"]["key_path"], key_path)
+        status, _headers, settings = self.json_request("GET", "/api/settings")
+        self.assertEqual(settings["runtime"]["ssh"]["key_path"], key_path)
+
+        found = {"exists": True, "key_path": key_path, "public_key": public_key}
+        with mock.patch("macrunner.server.inspect_ssh_key", return_value=dict(found)):
+            status, _headers, data = self.json_request("GET", "/api/runtime/ssh-key")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["exists"])
+        self.assertTrue(data["saved"])
+        self.assertEqual(data["configured_key_path"], key_path)
+
+    def test_diagnostics_redacts_osk_and_private_values(self):
+        secret = "DIAGSECRET-" + "Z" * 53
+        self.assertEqual(len(secret), 64)
+        self.app.config_store.update({"runtime": {"qemu": {"osk": secret, "extra_args": f"-device isa-applesmc,osk={secret},foo=bar"}}})
+        log_path = self.data_dir / "logs" / "qemu.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(f"qemu: -device isa-applesmc,osk={secret}\n", encoding="utf-8")
+
+        status, _headers, raw = self.request("GET", "/api/diagnostics")
+        self.assertEqual(status, 200)
+        self.assertNotIn(secret.encode(), raw)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertTrue(data["redacted"])
+        self.assertIn("Apple OSK", data["note"])
+        self.assertEqual(data["settings"]["runtime"]["qemu"]["osk"], "")
+        self.assertTrue(data["settings"]["runtime"]["qemu"]["osk_configured"])
+        self.assertEqual(data["settings"]["runtime"]["qemu"]["extra_args"], "-device isa-applesmc,osk=***,foo=bar")
+        self.assertIn("osk=***", data["qemu_command"])
+        self.assertIn("osk=***", data["qemu_log"])
+        status, _headers, settings = self.json_request("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        self.assertIn(secret, settings["runtime"]["qemu"]["extra_args"])
+        for key in ("generated_at", "version", "platform", "runtime", "doctor", "vm_setup", "backups", "ssh_key"):
+            self.assertIn(key, data)
+        self.assertIn("checks", data["doctor"])
+        self.assertIsInstance(data["backups"], list)
+        self.assertIn("exists", data["ssh_key"])
+
+    def test_shared_gate_blocks_vm_start_and_setup_during_restore(self):
+        self.assertTrue(self.app.vm_gate.acquire("restore"))
+        try:
+            status, _headers, data = self.json_request("POST", "/api/runtime/qemu/start")
+            self.assertEqual(status, 409)
+            self.assertEqual(data["error"]["code"], "vm_busy")
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/setup", {"macos_version": "sonoma", "disk_gb": 80})
+            self.assertEqual(status, 409)
+            self.assertEqual(data["error"]["code"], "vm_busy")
+        finally:
+            self.app.vm_gate.release("restore")
+        self.assertIsNone(self.app.vm_gate.owner())
+        self.assertEqual(self.app.provisioner.status()["status"], "idle")
+
+    def test_setup_preflight_blocks_api_start(self):
+        with mock.patch.object(provision, "disk_free_bytes", return_value=100 * 1024**2):
+            status, _headers, data = self.json_request("GET", "/api/runtime/vm/setup")
+            self.assertEqual(status, 200)
+            self.assertFalse(data["preflight"]["ok"])
+            self.assertEqual(data["preflight"]["blockers"], 1)
+            status, _headers, overview = self.json_request("GET", "/api/overview")
+            self.assertEqual(status, 200)
+            self.assertFalse(overview["vm_setup"]["preflight"]["ok"])
+            status, _headers, data = self.json_request("POST", "/api/runtime/vm/setup", {"macos_version": "sonoma", "disk_gb": 80})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["error"]["code"], "preflight_failed")
+        self.assertIn("Free at least 6 GB", data["error"]["message"])
+        self.assertEqual(self.app.provisioner.status()["status"], "idle")
+
+
 if __name__ == "__main__":
     unittest.main()

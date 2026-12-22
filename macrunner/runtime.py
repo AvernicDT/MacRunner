@@ -29,11 +29,12 @@ class RuntimeOffline(AppError):
 class RuntimeManager:
     CACHE_TTL = 4.0
 
-    def __init__(self, config_store: ConfigStore, library: Library, qemu: QemuManager, data_dir: Path, provisioner: Any = None):
+    def __init__(self, config_store: ConfigStore, library: Library, qemu: QemuManager, data_dir: Path, provisioner: Any = None, gate: Any = None):
         self.config_store = config_store
         self.library = library
         self.qemu = qemu
         self.provisioner = provisioner
+        self.gate = gate
         self.data_dir = Path(data_dir)
         self.tmp_dir = self.data_dir / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -361,9 +362,18 @@ class RuntimeManager:
     # ---- VM lifecycle ---------------------------------------------------
 
     def start_vm(self) -> dict[str, Any]:
-        result = self.qemu.start(self.config_store.load())
-        self.invalidate()
-        return result
+        if self.gate is not None and not self.gate.acquire("vm-start"):
+            owner = self.gate.owner()
+            if owner in ("backup", "restore"):
+                raise AppError("A VM disk backup or restore is running. Wait for it to finish before you start the VM.", code="vm_busy", status=409)
+            raise AppError("The VM is busy with another action. Wait for it to finish, then start the VM.", code="vm_busy", status=409)
+        try:
+            result = self.qemu.start(self.config_store.load())
+            self.invalidate()
+            return result
+        finally:
+            if self.gate is not None:
+                self.gate.release("vm-start")
 
     def stop_vm(self) -> dict[str, Any]:
         result = self.qemu.stop(self.config_store.load())

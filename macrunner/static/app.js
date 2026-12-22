@@ -100,6 +100,12 @@ const state = {
   vmSetupForm: null,
   vmSetupError: "",
   setupTimer: null,
+  sshKey: null,
+  backups: null,
+  backupsTotal: 0,
+  backupsDir: "",
+  backupsLoading: false,
+  backupsError: "",
 };
 
 /* ---------- Small helpers ---------- */
@@ -138,6 +144,13 @@ function fmtDate(iso) {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
+function fmtDateTime(iso) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
 function titleCase(text) {
   return String(text || "").replace(/[-_]+/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
 }
@@ -155,6 +168,10 @@ function categoryLabel(app) {
 
 function isBusy(key) {
   return state.busy.has(key);
+}
+
+function backupOpBusy() {
+  return isBusy("create-backup") || isBusy("restore-backup");
 }
 
 function setBusy(key, value) {
@@ -488,7 +505,7 @@ function stagePlaceholderInner() {
         <h3>${failure ? "Finish setting up your macOS VM." : "Your Mac runs in a local VM."}</h3>
         <p>${failure ? esc(setup.message || "The last setup did not finish. Finished downloads are reused.") : "MacRunner downloads QEMU, OpenCore, and Apple's recovery image, builds the boot disk, creates the macOS disk, and sets up the Apple OSK. You only need Windows Hypervisor Platform and an Internet connection."}</p>
         <div class="stage-cta">
-          <button class="btn btn-primary btn-lg" type="button" data-action="open-vm-setup">${icon("bolt")}${failure ? "Try setup again" : "Prepare macOS VM"}</button>
+          <button class="btn btn-primary btn-lg" type="button" data-action="open-vm-setup" ${backupOpBusy() ? "disabled" : ""}>${icon("bolt")}${failure ? "Try setup again" : "Prepare macOS VM"}</button>
           <a class="btn btn-on-dark btn-lg" href="#/guide">Setup guide</a>
         </div>`;
     }
@@ -496,7 +513,7 @@ function stagePlaceholderInner() {
       <h3>Your macOS VM is ready.</h3>
       <p>Click Start VM to boot macOS. On the first boot, connect the display, pick the macOS installer in the OpenCore boot menu, and install macOS from the Recovery screen. Later boots start the installed macOS.</p>
       <div class="stage-cta">
-        <button class="btn btn-primary btn-lg" type="button" data-action="start-vm" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>
+        <button class="btn btn-primary btn-lg" type="button" data-action="start-vm" ${isBusy("start-vm") || backupOpBusy() ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>
         <a class="btn btn-on-dark btn-lg" href="#/runtime">Runtime settings</a>
       </div>`;
   }
@@ -621,6 +638,7 @@ function runtimeCardInner() {
   const startBusy = isBusy("start-vm");
   const stopBusy = isBusy("stop-vm");
   const testBusy = isBusy("test-runtime");
+  const backupBusy = backupOpBusy();
   if (mode === "qemu") {
     const setup = vm.setup || {};
     if (vm.running) {
@@ -628,9 +646,9 @@ function runtimeCardInner() {
     } else if (setup.running) {
       modeAction = `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>`;
     } else if (!vm.setup_ready) {
-      modeAction = `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}Prepare macOS VM</button>`;
+      modeAction = `<button class="btn btn-primary" type="button" data-action="open-vm-setup" ${backupBusy ? "disabled" : ""}>${icon("bolt")}Prepare macOS VM</button>`;
     } else {
-      modeAction = `<button class="btn btn-primary" type="button" data-action="start-vm" ${startBusy ? "disabled" : ""}>${startBusy ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>`;
+      modeAction = `<button class="btn btn-primary" type="button" data-action="start-vm" ${startBusy || backupBusy ? "disabled" : ""}>${startBusy ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>`;
     }
   } else {
     modeAction = `<button class="btn btn-primary" type="button" data-action="test-runtime" ${testBusy ? "disabled" : ""}>${testBusy ? `<span class="spinner"></span>Testing…` : `${icon("plug")}Test connection`}</button>`;
@@ -665,7 +683,7 @@ function runtimeCardSignature() {
     runtime?.mode, runtime?.online, runtime?.summary, runtime?.reason, runtime?.macos, runtime?.ssh,
     runtime?.vm?.running, runtime?.vm?.pid, runtime?.vm?.setup_ready, runtime?.vm?.setup?.running,
     runtime?.vm?.osk_configured, runtime?.display?.ready, state.vnc.status,
-    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"),
+    isBusy("start-vm"), isBusy("stop-vm"), isBusy("test-runtime"), isBusy("create-backup"), isBusy("restore-backup"),
   ]);
 }
 
@@ -771,6 +789,31 @@ function setupCancelButtonHtml(setup) {
   return `<button class="btn btn-danger-soft" type="button" data-action="cancel-vm-setup" ${canceling ? "disabled" : ""}>${canceling ? `<span class="spinner"></span>Stopping…` : `${icon("stop")}Cancel setup`}</button>`;
 }
 
+function setupPreflightHtml(preflight, { ready = false } = {}) {
+  const checks = (preflight?.checks || []).filter((check) => check.status === "fail" || check.status === "warn");
+  if (!checks.length) return "";
+  const blockers = checks.filter((check) => check.status === "fail").length;
+  const title = blockers ? (ready ? "Setup is ready; check these before the next setup" : "Setup needs attention") : "Setup checks";
+  const note = blockers
+    ? (ready ? "Your VM files are ready. Fix the failed check before you run setup again." : "Fix the failed check before setup can start.")
+    : "Warnings do not stop setup.";
+  return `
+    <div class="setup-preflight">
+      <div class="setup-preflight-head">${icon(blockers ? "alert" : "info", "icon-sm")}<strong>${esc(title)}</strong><span>${esc(note)}</span></div>
+      <ul class="setup-preflight-list">
+        ${checks.map((check) => `
+          <li class="setup-preflight-row is-${esc(check.status)}">
+            <span class="setup-preflight-icon" role="img" aria-label="${check.status === "fail" ? "Failed" : "Warning"}">${icon(check.status === "fail" ? "x" : "alert")}</span>
+            <div>
+              <strong>${esc(check.label)}</strong>
+              <span>${esc(check.detail)}</span>
+              ${check.fix ? `<span class="setup-preflight-fix">${esc(check.fix)}</span>` : ""}
+            </div>
+          </li>`).join("")}
+      </ul>
+    </div>`;
+}
+
 function vmSetupFormHtml(setup) {
   const form = ensureVmSetupForm();
   const versions = setup.macos_versions || [];
@@ -856,6 +899,7 @@ function vmSetupModalBody() {
     parts.push(`<div class="setup-banner"><span class="setup-banner-icon">${icon("info")}</span><div><strong>Setup was canceled</strong><span>${esc(setup.message || "Finished downloads are kept and reused next time.")}</span></div></div>`);
   }
   if (ready) parts.push(vmSetupSuccessHtml(setup));
+  const preflightBlock = setupPreflightHtml(setup.preflight, { ready });
   const stepsBlock = `<div class="setup-steps-block"><h3 class="setup-subhead">Setup progress</h3>${vmSetupStepsHtml(setup)}</div>`;
   const optionsBlock = `<div class="setup-options"><h3 class="setup-subhead">${ready ? "Prepare again or change options" : "Choose setup options"}</h3>${vmSetupFormHtml(setup)}${ready ? `<p class="hint setup-hint">Your existing macOS disk and macOS installation are never erased. Changing the version replaces the recovery installer only; “Download everything again” also refreshes QEMU and OpenCore. Open “Setup details, options, and log” above to pick options, then click “Prepare again”.</p>` : `<p class="hint setup-hint">Expect about 1 GB of downloads. Files are stored in your MacRunner data folder. Setup runs in the background, so you can close this window and keep using MacRunner.</p>`}</div>`;
   const logs = setup.logs || [];
@@ -864,8 +908,9 @@ function vmSetupModalBody() {
     parts.push(stepsBlock);
     parts.push(logBlock);
   } else if (ready) {
-    parts.push(`<details class="advanced"><summary>Setup details, options, and log</summary><div class="advanced-body setup-details-body">${stepsBlock}${optionsBlock}${logBlock}</div></details>`);
+    parts.push(`<details class="advanced"><summary>Setup details, options, and log</summary><div class="advanced-body setup-details-body">${preflightBlock}${stepsBlock}${optionsBlock}${logBlock}</div></details>`);
   } else {
+    if (preflightBlock) parts.push(preflightBlock);
     parts.push(optionsBlock);
     parts.push(stepsBlock);
     if (hasActivity || logs.length) parts.push(logBlock);
@@ -1042,6 +1087,8 @@ function runtimeSetupCardHtml() {
   const running = setupIsActive(setup);
   const ready = setupIsComplete(setup);
   const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
+  const opBusy = backupOpBusy();
+  const opAttrs = opBusy ? ' disabled title="Wait for the backup or restore to finish."' : "";
   const versionLabel = setup.macos_label || labelForMacosVersion(state.vmSetupForm?.macos_version || setup.macos_version);
   return `
     <section class="form-card setup-card" id="runtime-setup-card">
@@ -1058,14 +1105,15 @@ function runtimeSetupCardHtml() {
       ${ready && !running ? `<p class="setup-ready-note">${icon("check")}<span>VM files are ready. ${vmRunning ? "The VM is running." : "Click Start VM to boot macOS."}</span></p>` : ""}
       ${vmSetupStepsHtml(setup, { compact: true })}
       ${vmSetupFactsHtml(setup, { inline: true, versionLabel })}
+      ${setupPreflightHtml(setup.preflight, { ready: ready && !running })}
       <div class="card-actions setup-card-actions">
         ${running
           ? `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}View setup progress</button>${setupCancelButtonHtml(setup)}`
           : ready
             ? (vmRunning
-              ? `<button class="btn btn-soft" type="button" data-action="open-vm-setup">${icon("check")}VM setup details</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup">Re-prepare</button>`
-              : `<button class="btn btn-primary" type="button" data-action="start-vm" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup">${icon("refresh")}Re-prepare</button>`)
-            : `<button class="btn btn-primary" type="button" data-action="open-vm-setup">${icon("bolt")}${setup.status === "error" || setup.status === "canceled" ? "Try setup again" : "Prepare macOS VM"}</button><a class="btn btn-ghost" href="#/guide">View guide</a>`}
+              ? `<button class="btn btn-soft" type="button" data-action="open-vm-setup">${icon("check")}VM setup details</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup"${opAttrs}>Re-prepare</button>`
+              : `<button class="btn btn-primary" type="button" data-action="start-vm" ${isBusy("start-vm") || opBusy ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button><button class="btn btn-ghost" type="button" data-action="open-vm-setup"${opAttrs}>${icon("refresh")}Re-prepare</button>`)
+            : `<button class="btn btn-primary" type="button" data-action="open-vm-setup"${opAttrs}>${icon("bolt")}${setup.status === "error" || setup.status === "canceled" ? "Try setup again" : "Prepare macOS VM"}</button><a class="btn btn-ghost" href="#/guide">View guide</a>`}
       </div>
     </section>`;
 }
@@ -1075,13 +1123,229 @@ function refreshRuntimeSetupCard(force = false) {
   if (!host) return;
   const setup = state.vmSetup;
   const sig = JSON.stringify([
-    setup?.status, setup?.ready, setup?.running, setup?.message, setup?.macos_label, setup?.macos_version, setup?.checks,
+    setup?.status, setup?.ready, setup?.running, setup?.message, setup?.macos_label, setup?.macos_version, setup?.checks, setup?.preflight,
     (setup?.steps || []).map((step) => [step.status, step.message, step.progress, step.detail]),
-    state.vmSetupForm?.macos_version, state.overview?.runtime?.vm?.running, isBusy("start-vm"), isBusy("cancel-setup"),
+    state.vmSetupForm?.macos_version, state.overview?.runtime?.vm?.running, isBusy("start-vm"), isBusy("cancel-setup"), backupOpBusy(),
   ]);
   if (!force && host.dataset.sig === sig) return;
   host.dataset.sig = sig;
   host.innerHTML = runtimeSetupCardHtml();
+}
+
+/* ---------- VM disk backups ---------- */
+
+function backupsCardHtml() {
+  const items = state.backups || [];
+  const vmRunning = Boolean(state.overview?.runtime?.vm?.running);
+  const setupBusy = setupIsActive(state.vmSetup);
+  const restoring = isBusy("restore-backup");
+  const creating = isBusy("create-backup");
+  const deleting = isBusy("delete-backup");
+  const working = creating || restoring || deleting;
+  const loading = state.backupsLoading;
+  const blockReason = setupBusy
+    ? "Wait for VM setup to finish before you create or restore a backup."
+    : vmRunning
+      ? "Stop the VM before you create or restore a backup."
+      : "";
+  const blocked = Boolean(blockReason);
+  const total = Number(state.backupsTotal) || items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  let body = "";
+  if (state.backupsError && !items.length) {
+    body = `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>`;
+  } else if (state.backups === null) {
+    body = `<div class="doctor-loading"><span class="spinner"></span>Loading VM disk backups…</div>`;
+  } else if (!items.length) {
+    body = `<div class="backup-empty">${icon("folder")}<div><strong>No disk backups yet.</strong><span>Create a backup before you update macOS or make a major change. A backup copies the whole macOS disk, so it can be large.</span></div></div>`;
+  } else {
+    body = `<ul class="backup-list">${items.map((item) => `
+      <li class="backup-row">
+        <div class="backup-main">
+          <strong>${esc(item.label || item.id)}${item.automatic ? `<span class="backup-tag">Auto</span>` : ""}</strong>
+          <span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))} · <code>${esc(item.id)}</code></span>
+        </div>
+        <div class="backup-actions">
+          <button class="btn btn-soft btn-sm" type="button" data-action="restore-backup" data-backup-id="${esc(item.id)}" ${blocked || working ? "disabled" : ""} title="${esc(blockReason || "Replace the macOS disk with this backup")}">${icon("refresh")}Restore</button>
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="delete-backup" data-backup-id="${esc(item.id)}" aria-label="Delete backup ${esc(item.label || item.id)}" title="Delete backup" ${working ? "disabled" : ""}>${icon("trash")}</button>
+        </div>
+      </li>`).join("")}</ul>`;
+  }
+  return `
+    <section class="form-card backup-card" id="backup-card">
+      <div class="backup-card-head">
+        <div>
+          <h2>VM disk backups</h2>
+          <p>Save a copy of the stopped macOS disk before you change macOS. Backups stay in your MacRunner data folder.</p>
+        </div>
+        <div class="backup-card-actions">
+          <button class="btn btn-ghost btn-icon btn-sm" type="button" data-action="refresh-backups" aria-label="Refresh VM disk backups" title="Refresh backups" ${loading ? "disabled" : ""}>${loading ? `<span class="spinner"></span>` : icon("refresh")}</button>
+          <button class="btn btn-primary btn-sm" type="button" data-action="create-backup" ${blocked || working || loading ? "disabled" : ""} title="${esc(blockReason || "Copy the stopped macOS disk to a new backup")}">${creating ? `<span class="spinner"></span>Saving…` : `${icon("folder")}Create backup`}</button>
+        </div>
+      </div>
+      ${blockReason ? `<p class="backup-note">${icon("info", "icon-sm")}<span>${esc(blockReason)}</span></p>` : ""}
+      ${restoring ? `<p class="backup-note">${icon("info", "icon-sm")}<span>Restoring the macOS disk. This can take a while for a large disk.</span></p>` : ""}
+      ${state.backupsError && items.length ? `<div class="form-error" role="alert">${icon("alert")}<span>${esc(state.backupsError)}</span></div>` : ""}
+      ${body}
+      ${items.length ? `<div class="backup-foot"><span>${items.length} backup${items.length === 1 ? "" : "s"} · ${esc(fmtBytes(total))}</span><span class="mono">${esc(state.backupsDir || "")}</span></div>` : ""}
+    </section>`;
+}
+
+function refreshBackupsDom(force = false) {
+  const host = document.getElementById("runtime-backups-host");
+  if (!host) return;
+  const items = state.backups || [];
+  const sig = JSON.stringify([
+    state.backups === null, items.map((item) => [item.id, item.label, item.created_at, item.bytes, item.automatic]),
+    state.backupsTotal, state.backupsDir, state.backupsLoading, state.backupsError,
+    state.overview?.runtime?.vm?.running, setupIsActive(state.vmSetup),
+    isBusy("create-backup"), isBusy("restore-backup"), isBusy("delete-backup"), isBusy("refresh-backups"),
+  ]);
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = backupsCardHtml();
+}
+
+async function loadBackups({ silent = false } = {}) {
+  if (state.backupsLoading) return;
+  state.backupsLoading = true;
+  state.backupsError = "";
+  refreshBackupsDom(true);
+  try {
+    const data = await api("/api/runtime/vm/backups");
+    state.backups = data.backups || [];
+    state.backupsTotal = data.total_bytes || 0;
+    state.backupsDir = data.dir || "";
+  } catch (error) {
+    state.backupsError = error.message || "MacRunner could not load the backups.";
+    if (!silent) showError(error, "MacRunner could not load the VM disk backups.");
+  } finally {
+    state.backupsLoading = false;
+    refreshBackupsDom(true);
+  }
+}
+
+async function createBackup() {
+  if (isBusy("create-backup") || isBusy("restore-backup") || isBusy("delete-backup")) return;
+  if (state.overview?.runtime?.vm?.running) {
+    toast("Stop the VM before you create a backup.", "warn");
+    return;
+  }
+  if (setupIsActive(state.vmSetup)) {
+    toast("Wait for VM setup to finish before you create a backup.", "warn");
+    return;
+  }
+  setBusy("create-backup", true);
+  refreshBackupsDom(true);
+  refreshRuntimeCard();
+  refreshRuntimeSetupCard();
+  refreshRuntimeLivePanel(true);
+  try {
+    const data = await api("/api/runtime/vm/backups", { method: "POST", json: {} });
+    state.backups = data.backups || [];
+    state.backupsTotal = data.total_bytes || 0;
+    state.backupsDir = data.dir || state.backupsDir;
+    state.backupsError = "";
+    toast(`VM disk backup saved: ${data.backup?.label || "Backup"}.`, "success", 5000);
+  } catch (error) {
+    showError(error, "MacRunner could not create the VM disk backup.");
+  } finally {
+    setBusy("create-backup", false);
+    refreshBackupsDom(true);
+    refreshRuntimeCard();
+    refreshRuntimeSetupCard();
+    refreshRuntimeLivePanel(true);
+  }
+}
+
+function openRestoreBackupDialog(backupId) {
+  const item = (state.backups || []).find((backup) => backup.id === backupId);
+  if (!item) return;
+  openModal(
+    modalShell({
+      title: "Restore this VM disk backup?",
+      subtitle: "MacRunner replaces the current macOS disk with the backup.",
+      size: "modal-sm",
+      body: `
+        <p class="confirm-copy">MacRunner will stop if the VM is running or VM setup is active. Before it replaces the disk, it also saves the current disk as an automatic safety backup.</p>
+        <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
+      footer: `
+        <button class="btn btn-ghost" type="button" data-action="close-modal">Cancel</button>
+        <button class="btn btn-primary" type="button" data-action="confirm-restore-backup" data-backup-id="${esc(item.id)}" ${isBusy("restore-backup") ? "disabled" : ""}>${icon("refresh")}Restore backup</button>`,
+    }),
+    { type: "confirm", dismissible: true }
+  );
+}
+
+async function restoreBackup(backupId) {
+  if (!backupId || isBusy("restore-backup") || isBusy("create-backup") || isBusy("delete-backup")) return;
+  setBusy("restore-backup", true);
+  closeModal({ force: true });
+  refreshBackupsDom(true);
+  refreshRuntimeCard();
+  refreshRuntimeSetupCard();
+  refreshRuntimeLivePanel(true);
+  try {
+    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}/restore`, { method: "POST", json: {} });
+    state.backups = data.backups || [];
+    state.backupsTotal = data.total_bytes || 0;
+    state.backupsDir = data.dir || state.backupsDir;
+    state.backupsError = "";
+    toast(`The macOS disk was restored from ${data.restored?.label || backupId}.${data.safety_backup ? " The previous disk is saved as a safety backup." : ""}`, "success", 6500);
+    await refreshOverview({ silent: true });
+    if (state.route === "runtime") {
+      loadVmLogs();
+      loadDoctor({ refresh: true, quiet: true });
+    }
+  } catch (error) {
+    showError(error, "MacRunner could not restore the backup.");
+    await loadBackups({ silent: true });
+  } finally {
+    setBusy("restore-backup", false);
+    refreshBackupsDom(true);
+    refreshRuntimeCard();
+    refreshRuntimeSetupCard();
+    refreshRuntimeLivePanel(true);
+  }
+}
+
+function openDeleteBackupDialog(backupId) {
+  const item = (state.backups || []).find((backup) => backup.id === backupId);
+  if (!item) return;
+  openModal(
+    modalShell({
+      title: "Delete this VM disk backup?",
+      subtitle: "This cannot be undone.",
+      size: "modal-sm",
+      body: `
+        <p class="confirm-copy">MacRunner deletes this saved copy of the macOS disk from this PC. The current macOS disk is not changed.</p>
+        <div class="confirm-app">${icon("folder")}<div><strong>${esc(item.label || item.id)}</strong><span>${esc(fmtDateTime(item.created_at))} · ${esc(fmtBytes(item.bytes))}</span></div></div>`,
+      footer: `
+        <button class="btn btn-ghost" type="button" data-action="close-modal">Keep backup</button>
+        <button class="btn btn-danger" type="button" data-action="confirm-delete-backup" data-backup-id="${esc(item.id)}" ${isBusy("delete-backup") ? "disabled" : ""}>${icon("trash")}Delete backup</button>`,
+    }),
+    { type: "confirm", dismissible: true }
+  );
+}
+
+async function deleteBackup(backupId) {
+  if (!backupId || isBusy("delete-backup") || isBusy("create-backup") || isBusy("restore-backup")) return;
+  setBusy("delete-backup", true);
+  closeModal({ force: true });
+  refreshBackupsDom(true);
+  try {
+    const data = await api(`/api/runtime/vm/backups/${encodeURIComponent(backupId)}`, { method: "DELETE" });
+    state.backups = data.backups || [];
+    state.backupsTotal = data.total_bytes || 0;
+    state.backupsDir = data.dir || state.backupsDir;
+    state.backupsError = "";
+    toast("VM disk backup deleted.", "success");
+  } catch (error) {
+    showError(error, "MacRunner could not delete the VM disk backup.");
+    await loadBackups({ silent: true });
+  } finally {
+    setBusy("delete-backup", false);
+    refreshBackupsDom(true);
+  }
 }
 
 /* ---------- App cards ---------- */
@@ -1382,6 +1646,180 @@ function runtimeSelect({ id, label, value, options, hint = "", span2 = false }) 
     </div>`;
 }
 
+function sshKeyPanelHtml() {
+  const info = state.sshKey;
+  if (!info) {
+    return `<div class="ssh-key-panel"><div class="doctor-loading"><span class="spinner"></span>Checking the MacRunner SSH key…</div></div>`;
+  }
+  const exists = Boolean(info.exists);
+  const saved = Boolean(info.saved);
+  const busy = isBusy("create-ssh-key");
+  const keyPath = info.key_path || state.settings?.runtime?.ssh?.key_path || "";
+  return `
+    <div class="ssh-key-panel">
+      <div class="ssh-key-head">
+        <div class="ssh-key-title">
+          <span class="ssh-key-icon">${icon("key")}</span>
+          <div>
+            <strong>${exists ? "MacRunner SSH key" : "Create a MacRunner SSH key"}</strong>
+            <span>${exists ? (saved ? "This key is saved in Runtime settings. Add the public key line to ~/.ssh/authorized_keys in macOS." : "A key is on this PC. Press Use this key to save it in Runtime settings.") : "Make a new ed25519 key in the MacRunner data folder. MacRunner never overwrites an existing key."}</span>
+          </div>
+        </div>
+        <button class="btn btn-soft btn-sm" type="button" data-action="create-ssh-key" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>Working…` : `${icon("key")}${exists ? "Use this key" : "Create SSH key"}`}</button>
+      </div>
+      ${exists && info.public_key ? `
+        <div class="ssh-key-public">
+          <label for="ssh-public-key">Public key line · add it to ~/.ssh/authorized_keys in macOS</label>
+          <div class="ssh-key-copy-row">
+            <textarea class="input mono" id="ssh-public-key" rows="2" readonly>${esc(info.public_key)}</textarea>
+            <button class="btn btn-ghost" type="button" data-action="copy-ssh-key">${icon("copy")}Copy</button>
+          </div>
+          <span class="hint">Private key file: <code>${esc(keyPath)}</code>. Keep it on this PC.</span>
+        </div>` : ""}
+    </div>`;
+}
+
+function sshKeySignature() {
+  const info = state.sshKey;
+  return JSON.stringify([info?.exists, info?.public_key, info?.key_path, info?.saved, info?.configured_key_path, state.settings?.runtime?.ssh?.key_path, isBusy("create-ssh-key")]);
+}
+
+function syncSshKeyPanel(force = false) {
+  const host = document.getElementById("ssh-key-host");
+  if (!host) return;
+  const sig = sshKeySignature();
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = sshKeyPanelHtml();
+}
+
+function firstBootSteps() {
+  const setup = state.vmSetup;
+  const runtime = state.overview?.runtime || {};
+  const vm = runtime.vm || {};
+  const ready = Boolean(setup?.ready || vm.setup_ready);
+  const running = Boolean(vm.running);
+  const keyExists = Boolean(state.sshKey?.exists);
+  const online = Boolean(runtime.online);
+  const backupBusy = backupOpBusy();
+  const setupBusy = setupIsActive(setup) || isBusy("start-setup") || backupBusy;
+  const keyBusy = isBusy("create-ssh-key");
+  return [
+    {
+      title: "VM files ready",
+      detail: ready ? "QEMU, OpenCore, the recovery image, and the macOS disk are in place." : "Run Prepare macOS VM to get the boot files and the macOS disk.",
+      done: ready,
+      action: ready ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="open-vm-setup" ${backupBusy ? "disabled" : ""}>${icon("bolt")}Prepare VM</button>`,
+    },
+    {
+      title: "VM running",
+      detail: running ? "The macOS VM is running. Connect the display to install macOS." : "Start the VM, then pick the macOS installer in the OpenCore boot menu.",
+      done: running,
+      action: !running && ready && !setupBusy ? `<button class="btn btn-soft btn-sm" type="button" data-action="start-vm" ${isBusy("start-vm") ? "disabled" : ""}>${isBusy("start-vm") ? `<span class="spinner"></span>Starting…` : `${icon("play")}Start VM`}</button>` : "",
+    },
+    {
+      title: "SSH key ready",
+      detail: keyExists ? "Add the public key line to ~/.ssh/authorized_keys inside macOS." : "Create a key, then add the public key line inside macOS.",
+      done: keyExists,
+      action: keyExists ? "" : `<button class="btn btn-soft btn-sm" type="button" data-action="create-ssh-key" ${keyBusy ? "disabled" : ""}>${keyBusy ? `<span class="spinner"></span>Working…` : `${icon("key")}Create SSH key`}</button>`,
+    },
+    {
+      title: "SSH online",
+      detail: online ? "MacRunner can log in to macOS." : "Enter the macOS user name and private key, save, then press Test connection.",
+      done: online,
+      action: online ? "" : `<a class="btn btn-ghost btn-sm" href="#/guide">SSH steps</a>`,
+    },
+  ];
+}
+
+function firstBootPanelHtml() {
+  const steps = firstBootSteps();
+  const done = steps.filter((step) => step.done).length;
+  return `
+    <div class="first-boot-panel">
+      <div class="first-boot-head">
+        <div class="first-boot-title"><span class="first-boot-icon">${icon("check")}</span><div><strong>First-boot checklist</strong><span>Get from a new VM to a MacRunner SSH login.</span></div></div>
+        <span class="first-boot-count">${done} of ${steps.length} done</span>
+      </div>
+      <ol class="first-boot-steps">
+        ${steps.map((step, index) => `
+          <li class="first-boot-step ${step.done ? "is-done" : ""}">
+            <span class="first-boot-mark" role="img" aria-label="${step.done ? "Done" : `Step ${index + 1} not done`}">${step.done ? icon("check") : index + 1}</span>
+            <div class="first-boot-main"><strong>${esc(step.title)}</strong><span>${esc(step.detail)}</span></div>
+            ${step.action ? `<div class="first-boot-action">${step.action}</div>` : ""}
+          </li>`).join("")}
+      </ol>
+    </div>`;
+}
+
+function firstBootSignature() {
+  const runtime = state.overview?.runtime || {};
+  const setup = state.vmSetup;
+  return JSON.stringify([
+    setup?.ready, setup?.status, setupIsActive(setup), runtime.vm?.setup_ready, runtime.vm?.running, runtime.online,
+    state.sshKey?.exists, isBusy("create-ssh-key"), isBusy("start-vm"), isBusy("start-setup"), backupOpBusy(),
+  ]);
+}
+
+function syncFirstBootPanel(force = false) {
+  const host = document.getElementById("first-boot-host");
+  if (!host) return;
+  const sig = firstBootSignature();
+  if (!force && host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = firstBootPanelHtml();
+}
+
+function syncRuntimeHelperUi(force = false) {
+  syncSshKeyPanel(force);
+  syncFirstBootPanel(force);
+}
+
+async function loadSshKey() {
+  try {
+    state.sshKey = await api("/api/runtime/ssh-key");
+  } catch {
+    if (!state.sshKey) state.sshKey = { exists: false, key_path: "", public_key: "", saved: false };
+  }
+  syncSshKeyPanel(true);
+  syncFirstBootPanel(true);
+}
+
+async function createSshKey() {
+  if (isBusy("create-ssh-key")) return;
+  setBusy("create-ssh-key", true);
+  syncSshKeyPanel(true);
+  syncFirstBootPanel(true);
+  try {
+    const data = await api("/api/runtime/ssh-key", { method: "POST", json: {} });
+    state.sshKey = { ...(state.sshKey || {}), ...data, exists: true, saved: true };
+    if (state.settings?.runtime?.ssh) state.settings.runtime.ssh.key_path = data.key_path || "";
+    const field = document.getElementById("f-ssh-key");
+    if (field) field.value = data.key_path || "";
+    syncSshKeyPanel(true);
+    syncFirstBootPanel(true);
+    refreshRuntimeLivePanel(true);
+    toast(data.created ? "SSH key created and saved in Runtime settings." : "Existing MacRunner SSH key saved in Runtime settings.", "success", 5000);
+    loadDoctor({ refresh: true, quiet: true });
+  } catch (error) {
+    showError(error, "MacRunner could not create the SSH key.");
+  } finally {
+    setBusy("create-ssh-key", false);
+    syncSshKeyPanel(true);
+    syncFirstBootPanel(true);
+  }
+}
+
+async function copySshKey() {
+  const text = state.sshKey?.public_key || "";
+  if (!text) {
+    toast("Create an SSH key first.", "warn");
+    return;
+  }
+  const ok = await copyText(text);
+  toast(ok ? "Public key copied. Add it to ~/.ssh/authorized_keys on the Mac." : "Copy failed. Select the public key and copy it manually.", ok ? "success" : "warn", 5000);
+}
+
 function runtimeFormHtml() {
   const rt = state.settings?.runtime;
   if (!rt) return `<div class="card form-card"><div class="doctor-loading"><span class="spinner"></span>Loading runtime settings…</div></div>`;
@@ -1480,8 +1918,9 @@ function runtimeFormHtml() {
             ${runtimeField({ id: "f-ssh-user", label: "SSH user name", value: ssh.user, placeholder: "macrunner", hint: "The short user name shown in macOS Settings → Users & Groups." })}
             ${runtimeField({ id: "f-ssh-key", label: "Private key file", value: ssh.key_path, mono: true, placeholder: "C:\\Users\\you\\.ssh\\macrunner_ed25519", hint: "Leave empty to use your SSH agent or default key. The key stays on this PC." })}
           </div>
+          <div id="ssh-key-host" class="ssh-key-host">${sshKeyPanelHtml()}</div>
           <details class="advanced">
-            <summary>Create an SSH key on Windows</summary>
+            <summary>SSH key command line (manual)</summary>
             <div class="advanced-body">
               <pre class="code-block">ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\macrunner_ed25519"
 type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre>
@@ -1489,6 +1928,8 @@ type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre>
             </div>
           </details>
         </section>
+
+        <div id="first-boot-host" class="first-boot-host"${mode !== "qemu" ? " hidden" : ""}>${firstBootPanelHtml()}</div>
 
         <div class="form-error" id="runtime-form-error" role="alert" hidden></div>
         <div class="form-footer">
@@ -1502,11 +1943,16 @@ type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre>
 
 function refreshRuntimeLivePanel(force = false) {
   const host = document.getElementById("runtime-live-panel");
-  if (!host) return;
-  const sig = runtimeCardSignature();
-  if (!force && host.dataset.sig === sig) return;
-  host.dataset.sig = sig;
-  host.innerHTML = runtimeCardInner();
+  if (host) {
+    const sig = runtimeCardSignature();
+    if (force || host.dataset.sig !== sig) {
+      host.dataset.sig = sig;
+      host.innerHTML = runtimeCardInner();
+    }
+  }
+  syncRuntimeHelperUi();
+  syncDiagnosticsButtons();
+  refreshBackupsDom();
 }
 
 function doctorFullHtml() {
@@ -1536,12 +1982,14 @@ function runtimePageHtml() {
         <p class="lede">Choose where macOS runs. MacRunner copies apps there, opens them, and brings that Mac's screen back to this PC.</p>
       </div>
       <div class="head-actions">
+        <button class="btn btn-ghost btn-lg" type="button" data-action="copy-diagnostics">${icon("file")}Copy diagnostics</button>
         <a class="btn btn-ghost btn-lg" href="#/guide">${icon("guide")}Setup guide</a>
       </div>
     </section>
     <div class="runtime-layout">
       <div class="runtime-main-col">
         <div id="runtime-setup-host"></div>
+        <div id="runtime-backups-host"></div>
         <div id="runtime-form-host">${runtimeFormHtml()}</div>
       </div>
       <aside class="runtime-side" aria-label="Runtime status">
@@ -1607,7 +2055,7 @@ function guidePageHtml() {
           <li><strong>Turn on Windows Hypervisor Platform.</strong> Open Windows Features (<code>optionalfeatures.exe</code>), check <strong>Windows Hypervisor Platform</strong>, then restart Windows. Also turn on virtualization (VT-x or AMD-V) in the PC's BIOS or UEFI settings. 7-Zip is needed to unpack QEMU; the MacRunner installer adds it when Internet access is available, or install it from <a class="text-link" href="https://www.7-zip.org/" target="_blank" rel="noreferrer">7-zip.org</a>.</li>
           <li><strong>Click Prepare macOS VM.</strong> In <a class="text-link" href="#/runtime">Runtime</a>, choose macOS Sonoma (recommended), Sequoia, or Tahoe, and the disk size. MacRunner downloads QEMU for Windows, OpenCore 1.0.8 with Lilu, VirtualSMC, and WhateverGreen, and Apple's recovery image (about 1 GB in total), builds the OpenCore boot disk, converts the recovery image, creates a qcow2 disk, and configures a working Apple OSK. You can close the window while it runs. Or run <code>macrunner vm setup</code> in a terminal.</li>
           <li><strong>Start the VM and connect the display.</strong> Click Start VM, then Connect display. The OpenCore boot menu appears in the display; choose the macOS installer entry. When macOS Recovery opens, use <strong>Disk Utility</strong> to erase the empty QEMU HARDDISK (the largest internal disk, about 80 GB) as APFS with GUID Partition Map, close Disk Utility, and choose <strong>Reinstall macOS</strong>. Pick the disk and wait for the installation, then create your macOS user in the assistant.</li>
-          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. Add your SSH public key to <code>~/.ssh/authorized_keys</code> for your macOS user (the key steps are in the Remote Mac card).</li>
+          <li><strong>Turn on Remote Login inside macOS.</strong> Open System Settings → General → Sharing and enable Remote Login. In MacRunner, open Runtime → Mac login, click Create SSH key, and copy the public key line to <code>~/.ssh/authorized_keys</code> for your macOS user. The First-boot checklist tracks the four steps.</li>
           <li><strong>Connect MacRunner to macOS.</strong> In Runtime → Mac login, enter the same macOS user name (default <code>macrunner</code>) and your private key path. Save changes and click Test connection. Then install an app and press Launch.</li>
         </ol>
         <pre>Server:     ${esc(window.location.origin || "http://127.0.0.1:3847")}
@@ -1623,7 +2071,7 @@ Display:    127.0.0.1:5905  (QEMU VNC, opened inside MacRunner)</pre>
         <p class="guide-lead">Keep this if you already have a Mac, a Mac mini, an Apple Silicon Mac, or a Mac cloud instance. MacRunner sends apps to it over SSH and shows its screen over VNC. It also runs Apple Silicon apps that an Intel VM cannot run.</p>
         <ol class="guide-list">
           <li><strong>Turn on sharing on the Mac.</strong> Open System Settings → General → Sharing and enable <strong>Remote Login</strong> and <strong>Screen Sharing</strong>. Note the Mac's hostname or IP address and your user name.</li>
-          <li><strong>Create an SSH key on Windows.</strong> Run this in PowerShell, then copy the public key line from the second command:
+          <li><strong>Create an SSH key.</strong> In Runtime → Mac login, click Create SSH key and copy the public key line. To make a key by hand instead, run this in PowerShell:
             <pre>ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\macrunner_ed25519"
 type "$env:USERPROFILE\.ssh\macrunner_ed25519.pub"</pre></li>
           <li><strong>Authorize the key on the Mac.</strong> In Terminal on the Mac, add the line to <code>~/.ssh/authorized_keys</code>:
@@ -1764,7 +2212,10 @@ function renderRoute({ preserveFocus = false } = {}) {
   } else if (state.route === "runtime") {
     page.innerHTML = runtimePageHtml();
     refreshRuntimeSetupCard(true);
+    refreshBackupsDom(true);
     refreshRuntimeLivePanel(true);
+    loadSshKey();
+    loadBackups({ silent: true });
     loadCommandPreview();
     loadVmLogs();
   } else if (state.route === "guide") {
@@ -1796,6 +2247,7 @@ function syncLive() {
   } else if (state.route === "runtime") {
     refreshRuntimeSetupCard(false);
     refreshRuntimeLivePanel(false);
+    refreshBackupsDom();
     refreshDoctorDom();
     if (runtime?.mode === "qemu" && runtime.vm?.running) loadVmLogs();
   }
@@ -2127,6 +2579,8 @@ function handleRuntimeModeChange(event) {
   document.querySelectorAll("[data-mode-panel]").forEach((panel) => {
     panel.hidden = panel.dataset.modePanel !== state.formMode;
   });
+  const firstBoot = document.getElementById("first-boot-host");
+  if (firstBoot) firstBoot.hidden = state.formMode !== "qemu";
   state.settingsDirty = true;
   updateDirtyNote();
   clearFormError();
@@ -2909,6 +3363,31 @@ async function copyCommandPreview() {
   toast(ok ? "QEMU command copied. The OSK stays hidden." : "Copy failed. Select the command text and copy it manually.", ok ? "success" : "warn", 3000);
 }
 
+function syncDiagnosticsButtons() {
+  document.querySelectorAll('[data-action="copy-diagnostics"]').forEach((button) => {
+    const busy = isBusy("diagnostics");
+    button.disabled = busy;
+    button.innerHTML = busy ? `<span class="spinner"></span>Copying…` : `${icon("file")}Copy diagnostics`;
+  });
+}
+
+async function copyDiagnostics() {
+  if (isBusy("diagnostics")) return;
+  setBusy("diagnostics", true);
+  syncDiagnosticsButtons();
+  try {
+    const data = await api("/api/diagnostics");
+    const text = JSON.stringify(data, null, 2);
+    const ok = await copyText(text);
+    toast(ok ? "Diagnostics copied. The Apple OSK and private keys are hidden." : "Copy failed. Open /api/diagnostics in a browser tab and copy the text.", ok ? "success" : "warn", 6000);
+  } catch (error) {
+    showError(error, "MacRunner could not build the diagnostics report.");
+  } finally {
+    setBusy("diagnostics", false);
+    syncDiagnosticsButtons();
+  }
+}
+
 async function handleDocumentClick(event) {
   const actionEl = event.target.closest?.("[data-action]");
   if (!actionEl) {
@@ -2917,6 +3396,7 @@ async function handleDocumentClick(event) {
   }
   const action = actionEl.dataset.action;
   const appId = actionEl.dataset.appId;
+  const backupId = actionEl.dataset.backupId;
   switch (action) {
     case "install":
       openInstallModal();
@@ -2968,6 +3448,33 @@ async function handleDocumentClick(event) {
       break;
     case "copy-command":
       copyCommandPreview();
+      break;
+    case "copy-diagnostics":
+      copyDiagnostics();
+      break;
+    case "create-ssh-key":
+      createSshKey();
+      break;
+    case "copy-ssh-key":
+      copySshKey();
+      break;
+    case "create-backup":
+      createBackup();
+      break;
+    case "refresh-backups":
+      loadBackups();
+      break;
+    case "restore-backup":
+      openRestoreBackupDialog(backupId);
+      break;
+    case "confirm-restore-backup":
+      restoreBackup(backupId);
+      break;
+    case "delete-backup":
+      openDeleteBackupDialog(backupId);
+      break;
+    case "confirm-delete-backup":
+      deleteBackup(backupId);
       break;
     case "refresh-log":
       loadVmLogs();

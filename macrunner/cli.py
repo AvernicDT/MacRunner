@@ -18,9 +18,10 @@ from . import APP_NAME, __version__
 from .provision import DEFAULT_DISK_GB, DEFAULT_MACOS_VERSION, MACOS_VERSIONS
 from .qemu import _is_pid_alive
 from .server import AppContext, DEFAULT_PORT, make_server
+from .sshkey import ensure_ssh_key
 from .util import AppError, atomic_write_json, format_bytes, now_iso, read_json
 
-COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "runtime", "vm", "version")
+COMMANDS = ("serve", "install", "list", "launch", "quit", "remove", "doctor", "diagnostics", "runtime", "vm", "version")
 
 
 def _print_error(message: str) -> None:
@@ -223,8 +224,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if report["summary"]["fails"] else 0
 
 
+def cmd_diagnostics(_args: argparse.Namespace) -> int:
+    context = _context()
+    print(json.dumps(context.diagnostics(), indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_runtime(args: argparse.Namespace) -> int:
     context = _context()
+    if args.runtime_command == "ssh-key":
+        result = ensure_ssh_key(context.data_dir)
+        context.config_store.update({"runtime": {"ssh": {"key_path": result["key_path"]}}})
+        context.runtime.invalidate()
+        result = {**result, "saved": True}
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        verb = "Created" if result["created"] else "Using existing"
+        print(f"{verb} SSH key: {result['key_path']}")
+        print("Public key (add this line to ~/.ssh/authorized_keys in macOS):")
+        print(result["public_key"])
+        print("Saved this private key path in Runtime settings.")
+        return 0
     if args.runtime_command == "test":
         status = context.runtime.test_connection()
         if status["online"]:
@@ -318,9 +339,55 @@ def _cmd_vm_setup_status(context: AppContext, args: argparse.Namespace) -> int:
     return 0 if state["ready"] else 1
 
 
+def _cmd_vm_backup(context: AppContext, args: argparse.Namespace) -> int:
+    action = args.backup_command
+    if action == "list":
+        payload = context.backups_payload()
+        if args.json:
+            print(json.dumps({"ok": True, **payload}, indent=2, ensure_ascii=False))
+            return 0
+        items = payload["backups"]
+        if not items:
+            print("No VM disk backups yet. Run: macrunner vm backup create")
+            return 0
+        print(f"{'ID':<21}  {'Name':<32}  {'Size':>10}  Created")
+        for item in items:
+            print(f"{item['id']:<21}  {str(item.get('label') or '')[:32]:<32}  {format_bytes(item.get('bytes')):>10}  {item.get('created_at') or ''}")
+        return 0
+    if action == "create":
+        backup = context.backups.create(getattr(args, "label", None))
+        if args.json:
+            print(json.dumps({"ok": True, "backup": backup, **context.backups_payload()}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Created VM disk backup {backup['id']}: {backup['label']} ({format_bytes(backup['bytes'])}).")
+        print(f"Folder: {context.backups.backups_dir / backup['id']}")
+        return 0
+    if action == "restore":
+        result = context.backups.restore(args.id)
+        if args.json:
+            print(json.dumps({"ok": True, **result, **context.backups_payload()}, indent=2, ensure_ascii=False))
+            return 0
+        restored = result["restored"]
+        print(f"Restored the macOS disk from backup {restored['id']} ({restored['label']}).")
+        safety = result.get("safety_backup")
+        if safety:
+            print(f"Saved the previous disk as safety backup {safety['id']}.")
+        return 0
+    if action == "remove":
+        removed = context.backups.remove(args.id)
+        if args.json:
+            print(json.dumps({"ok": True, "removed_backup": removed, **context.backups_payload()}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Removed VM disk backup {removed['id']} ({removed['label']}).")
+        return 0
+    return 2
+
+
 def cmd_vm(args: argparse.Namespace) -> int:
     context = _context()
     action = args.vm_command
+    if action == "backup":
+        return _cmd_vm_backup(context, args)
     if action == "setup":
         return _cmd_vm_setup(context, args)
     if action == "setup-status":
@@ -390,12 +457,18 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true", help="Print JSON")
     doctor.set_defaults(func=cmd_doctor)
 
+    diagnostics = sub.add_parser("diagnostics", help="Print a redacted diagnostic report as JSON")
+    diagnostics.set_defaults(func=cmd_diagnostics)
+
     runtime = sub.add_parser("runtime", help="Test or inspect the configured Mac runtime")
     runtime_sub = runtime.add_subparsers(dest="runtime_command", required=True)
     runtime_test = runtime_sub.add_parser("test", help="Test the connection to the Mac or VM")
     runtime_test.set_defaults(func=cmd_runtime)
     runtime_status = runtime_sub.add_parser("status", help="Print runtime status as JSON")
     runtime_status.set_defaults(func=cmd_runtime)
+    runtime_ssh_key = runtime_sub.add_parser("ssh-key", help="Create or show the SSH key MacRunner uses for the Mac")
+    runtime_ssh_key.add_argument("--json", action="store_true", help="Print JSON")
+    runtime_ssh_key.set_defaults(func=cmd_runtime)
 
     vm = sub.add_parser("vm", help="Control the managed QEMU macOS VM")
     vm_sub = vm.add_subparsers(dest="vm_command", required=True)
@@ -413,6 +486,23 @@ def build_parser() -> argparse.ArgumentParser:
     vm_setup_status = vm_sub.add_parser("setup-status", help="Show the VM setup steps and readiness")
     vm_setup_status.add_argument("--json", action="store_true", help="Print JSON")
     vm_setup_status.set_defaults(func=cmd_vm)
+    vm_backup = vm_sub.add_parser("backup", help="Create, list, restore, or remove VM disk backups")
+    backup_sub = vm_backup.add_subparsers(dest="backup_command", required=True)
+    backup_list = backup_sub.add_parser("list", help="List VM disk backups")
+    backup_list.add_argument("--json", action="store_true", help="Print JSON")
+    backup_list.set_defaults(func=cmd_vm)
+    backup_create = backup_sub.add_parser("create", help="Copy the stopped macOS disk to a new backup")
+    backup_create.add_argument("--label", default=None, help="Backup name (default: current date and time)")
+    backup_create.add_argument("--json", action="store_true", help="Print JSON")
+    backup_create.set_defaults(func=cmd_vm)
+    backup_restore = backup_sub.add_parser("restore", help="Replace the stopped macOS disk with a backup")
+    backup_restore.add_argument("id", help="Backup ID from `macrunner vm backup list`")
+    backup_restore.add_argument("--json", action="store_true", help="Print JSON")
+    backup_restore.set_defaults(func=cmd_vm)
+    backup_remove = backup_sub.add_parser("remove", help="Delete a saved VM disk backup")
+    backup_remove.add_argument("id", help="Backup ID from `macrunner vm backup list`")
+    backup_remove.add_argument("--json", action="store_true", help="Print JSON")
+    backup_remove.set_defaults(func=cmd_vm)
 
     version = sub.add_parser("version", help="Print the MacRunner version")
     version.set_defaults(func=lambda _args: (print(__version__), 0)[1])
