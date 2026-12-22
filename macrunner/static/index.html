@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="MacRunner installs macOS DMG and .app bundles and runs them through a managed macOS VM or a connected Mac.">
+  <title>MacRunner</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="alternate icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Main">
+      <a class="brand" href="#/overview" aria-label="MacRunner overview">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" role="img">
+            <defs>
+              <linearGradient id="brand-gradient" x1="8" y1="6" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#48ADFF"/>
+                <stop offset="1" stop-color="#0772E8"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="17" fill="url(#brand-gradient)"/>
+            <path d="M17 45V21l15 13 15-13v24" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="47.5" cy="17.5" r="5" fill="#FFB454"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">MacRunner</span>
+          <span class="brand-sub">for Windows</span>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="Sections">
+        <a class="nav-item" href="#/overview" data-route-link="overview">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>
+          <span>Overview</span>
+        </a>
+        <a class="nav-item" href="#/library" data-route-link="library">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+          <span>Library</span>
+          <span class="nav-badge" id="nav-library-count" hidden></span>
+        </a>
+        <a class="nav-item" href="#/runtime" data-route-link="runtime">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+          <span>Runtime</span>
+        </a>
+        <a class="nav-item" href="#/guide" data-route-link="guide">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 22V5.5Z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5A2.5 2.5 0 0 1 20 22V5.5Z"/></svg>
+          <span>Setup guide</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot">
+        <a class="runtime-mini" id="runtime-mini" href="#/runtime" aria-live="polite">
+          <span class="skeleton-line w-60"></span>
+          <span class="skeleton-line w-80"></span>
+        </a>
+        <p class="sidebar-version" id="sidebar-version">MacRunner</p>
+      </div>
+    </aside>
+
+    <main class="main" id="main" tabindex="-1">
+      <div class="page" id="page" aria-live="off"></div>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-stack" role="status" aria-live="polite"></div>
+  <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-overlay-card">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+      <strong>Drop to install</strong>
+      <span>DMG, ZIP, or an .app folder</span>
+    </div>
+  </div>
+
+  <input id="file-input" type="file" accept=".dmg,.zip" multiple hidden>
+  <input id="folder-input" type="file" webkitdirectory multiple hidden>
+  <noscript>
+    <div class="noscript">MacRunner needs JavaScript to show its interface.</div>
+  </noscript>
+</body>
+</html>
