@@ -1,5 +1,5 @@
 # MacRunner
-
+** Contributors, ensure you create a new branch before working on changes / enhancements, NEVER edit the main branch directly. Everything must run through PR **
 MacRunner lets you install and run macOS apps from Windows. It keeps a library of `.dmg`, `.zip`, and `.app` sources and runs them inside a real macOS virtual machine on your PC, built on QEMU. A real Mac over SSH is available as an optional second mode.
 
 > **Important:** Mac apps need macOS. MacRunner does not run macOS binaries directly on Windows. The local mode boots macOS in a QEMU virtual machine and brings only the screen and input to Windows. Apple's software license permits macOS on Apple-branded hardware only. You are responsible for using macOS in line with Apple's terms.
