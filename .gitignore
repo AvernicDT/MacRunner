@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# MacRunner local data
+.macrunner/
+data/
+*.log
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test and preview artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+preview-*.png
